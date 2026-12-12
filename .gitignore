@@ -1,0 +1,11 @@
+# runtime artifacts (stored under %LOCALAPPDATA%\FlashWiFi)
+*.log
+state.xml
+settings.json
+hosts.bak
+
+# editor / os noise
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
