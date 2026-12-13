@@ -1,8 +1,8 @@
 ﻿# =====================================================================
-# FlashWiFi core.ps1 - 核心引擎
-# 职责: 网络质量探测 / 三档智能加速策略 / 候选线路测速 / hosts 管理 /
-#       DNS(改IP) 切换 / 全机网络优化 / 状态与日志
-# 被 FlashWiFi.ps1 与后台任务点源(dot-source)加载, 不直接运行
+# FlashWiFi core.ps1 v1.1 - 核心引擎
+# 职责: 网络质量探测 / 三档智能加速策略 / 候选线路测速 / IP 记录缓存 /
+#       hosts 管理 / DNS(改IP) 切换 / GitHub 专项优化 / 全机网络优化
+# 被 FlashWiFi.ps1 与后台守护进程点源(dot-source)加载, 不直接运行
 # =====================================================================
 
 $ErrorActionPreference = 'Continue'
@@ -11,13 +11,15 @@ try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::
 # ------------------------- 配置区 -------------------------
 $script:FwConfig = @{
     # 轻度"页面加速"档位涉及的域名(避免过度加速)
-    PageDomains = @('github.com', 'www.github.com', 'codeload.github.com')
-    # 深度加速档位涉及的全部域名
+    PageDomains = @('github.com', 'www.github.com', 'codeload.github.com', 'raw.githubusercontent.com')
+    # 深度加速档位涉及的全部域名 (v1.1 由 9 个扩充到 13 个 GitHub 专项域名)
     AllDomains  = @(
         'github.com', 'www.github.com', 'codeload.github.com',
         'raw.githubusercontent.com', 'objects.githubusercontent.com',
-        'api.github.com', 'gist.github.com', 'gist.githubusercontent.com',
-        'avatars.githubusercontent.com'
+        'github-releases.githubusercontent.com', 'release-assets.githubusercontent.com',
+        'media.githubusercontent.com', 'cloud.githubusercontent.com',
+        'camo.githubusercontent.com', 'api.github.com',
+        'gist.github.com', 'ghcr.io'
     )
     # 候选线路来源: 多家公共 DoH DNS, 互为补充; 连续失败自动跳过, 系统 DNS 兜底
     DoHProviders = @(
@@ -26,33 +28,53 @@ $script:FwConfig = @{
         @{ Name = 'GoogleDNS';  Uri = 'https://dns.google/resolve' },
         @{ Name = 'Cloudflare'; Uri = 'https://cloudflare-dns.com/dns-query' }
     )
-    # 判定"直连质量极佳"的阈值(毫秒): github.com TCP 443 建连延迟低于该值则不加速
-    ExcellentTcpMs = 100
-    ProbeTimeoutMs = 1200   # 单条线路 TCP 探测超时
-    CandidateCap   = 4      # 每个域名最多实测的候选线路数
-    DohTimeoutSec  = 4      # 单个 DoH 服务商解析超时
+    ExcellentTcpMs = 100      # 直连极佳阈值(github.com TCP 443 建连延迟)
+    ProbeTimeoutMs = 1200     # 单条线路 TCP 探测超时
+    CandidateCap   = 5        # 每个域名最多实测的候选线路数
+    DohTimeoutSec  = 4        # 单个 DoH 服务商解析超时
+    IpRecordTtlDays = 7       # IP 记录缓存有效期
+    IpRecordCap     = 12      # 每个域名保留的 IP 记录上限
     Marker    = '# >>> FlashWiFi >>>'
     EndMarker = '# <<< FlashWiFi <<<'
-    TaskName  = 'FlashWiFi'
 }
-$script:FwDohFail = @{}   # DoH 服务商连续失败计数(整进程生命周期内生效)
+$script:FwDohFail = @{}   # DoH 服务商连续失败计数(进程生命周期内)
 
 # ------------------------- 路径区 -------------------------
-$script:FwDir      = if ($env:FLASHWIFI_HOME) { $env:FLASHWIFI_HOME } else { Join-Path $env:LOCALAPPDATA 'FlashWiFi' }
+$script:FwDir       = if ($env:FLASHWIFI_HOME) { $env:FLASHWIFI_HOME } else { Join-Path $env:LOCALAPPDATA 'FlashWiFi' }
 try { New-Item -ItemType Directory -Path $FwDir -Force | Out-Null } catch { }
 $script:FwLogPath      = Join-Path $FwDir 'flashwifi.log'
 $script:FwStatePath    = Join-Path $FwDir 'state.xml'
 $script:FwSettingsPath = Join-Path $FwDir 'settings.json'
+$script:FwIpCachePath  = Join-Path $FwDir 'ipcache.json'
+$script:FwGitTunePath  = Join-Path $FwDir 'gittune.json'
 $script:FwHostsPath    = Join-Path $env:SystemRoot 'system32\drivers\etc\hosts'
 $script:FwHostsBackup  = Join-Path $FwDir 'hosts.bak'
 
-# DNS 预设(改 IP 能力): 标签 -> IPv4 DNS 服务器列表
+# DNS 预设(改 IP 能力, v1.1 扩充): 标签 -> IPv4 DNS 服务器列表
 $script:FwDnsPresets = [ordered]@{
-    'Cloudflare 1.1.1.1' = @('1.1.1.1', '1.0.0.1')
-    'Google 8.8.8.8'     = @('8.8.8.8', '8.8.4.4')
-    'AliDNS 223.5.5.5'   = @('223.5.5.5', '223.6.6.6')
-    'DNSPod 119.29.29.29' = @('119.29.29.29', '182.254.116.116')
-    'AUTO (恢复自动获取)' = $null
+    'Cloudflare 1.1.1.1'        = @('1.1.1.1', '1.0.0.1')
+    'Google 8.8.8.8'            = @('8.8.8.8', '8.8.4.4')
+    'Quad9 9.9.9.9 (安全)'      = @('9.9.9.9', '149.112.112.112')
+    'AdGuard (无广告/无恶意)'   = @('94.140.14.14', '94.140.15.15')
+    'ControlD (Family 过滤)'    = @('76.76.2.3', '76.76.10.3')
+    '阿里 AliDNS 223.5.5.5'     = @('223.5.5.5', '223.6.6.6')
+    '腾讯 DNSPod 119.29.29.29'  = @('119.29.29.29', '182.254.116.116')
+    '114 DNS'                   = @('114.114.114.114', '114.114.115.115')
+    'Hinet 中华电信'            = @('168.95.1.1', '168.95.192.1')
+    'Yandex (无广告)'           = @('77.88.8.3', '77.88.8.7')
+    'OpenDNS FamilyShield'      = @('208.67.222.123', '208.67.220.123')
+    'AUTO (恢复自动获取)'       = $null
+}
+
+# Git 专项调优项: 键 -> 推荐值
+$script:FwGitTune = [ordered]@{
+    'http.postBuffer'        = '524288000'   # 500MB, 避免大仓库 push 因缓冲不足失败
+    'http.lowSpeedLimit'     = '1000'        # 低于 1KB/s 判定卡死
+    'http.lowSpeedTime'      = '60'          # 持续 60 秒才中止, 避免永久挂起
+    'fetch.parallel'         = '4'           # 子模块/并行抓取
+    'core.compression'       = '6'           # 打包压缩级别, 换取传输量
+    'remote.origin.proxy'    = $null
+    'url.https://github.com/.insteadOf' = 'git://github.com/'   # 禁止不安全的 git:// 协议
 }
 
 # ------------------------- 基础工具 -------------------------
@@ -86,26 +108,37 @@ function Measure-FwTcpLatency {
     } catch { return -1 } finally { $client.Close() }
 }
 
+function Get-FwJson {
+    param([string]$Path, $Default)
+    try {
+        if (Test-Path -LiteralPath $Path) {
+            return (Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json)
+        }
+    } catch { }
+    return $Default
+}
+
+function Set-FwJson {
+    param([string]$Path, $Value)
+    try { $Value | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $Path -Encoding UTF8 } catch { }
+}
+
 # ------------------------- 设置与状态 -------------------------
 function Get-FwSettings {
     $def = @{ enabled = $false; mode = 'auto'; interval = 3; watcherPid = 0 }
-    try {
-        if (Test-Path -LiteralPath $FwSettingsPath) {
-            $j = Get-Content -LiteralPath $FwSettingsPath -Raw | ConvertFrom-Json
-            foreach ($k in @($def.Keys)) { if ($null -ne $j.$k) { $def[$k] = $j.$k } }
-        }
-    } catch { }
+    $j = Get-FwJson -Path $FwSettingsPath -Default $null
+    if ($j) { foreach ($k in @($def.Keys)) { if ($null -ne $j.$k) { $def[$k] = $j.$k } } }
     return $def
 }
 
 function Set-FwSettings {
     param([hashtable]$Value)
-    try { $Value | ConvertTo-Json -Compress | Set-Content -LiteralPath $FwSettingsPath -Encoding ASCII } catch { }
+    Set-FwJson -Path $FwSettingsPath -Value $Value
 }
 
 function Set-FwState {
     param($Value)
-    try { $Value | Export-Clixml -LiteralPath $FwStatePath -Force -Depth 5 } catch { }
+    try { $Value | Export-Clixml -LiteralPath $FwStatePath -Force -Depth 6 } catch { }
 }
 
 function Get-FwState {
@@ -121,6 +154,53 @@ function Get-FwWatcherRunning {
     $wp = [int]$Settings.watcherPid
     if ($wp -le 0) { return $false }
     return [bool](Get-Process -Id $wp -ErrorAction SilentlyContinue)
+}
+
+# ------------------------- IP 记录缓存 (v1.1) -------------------------
+# 结构: @{ domain = @( @{ip=;ms=;src=;ts=} ) }
+function Read-FwIpCache {
+    $raw = Get-FwJson -Path $FwIpCachePath -Default $null
+    $map = @{}
+    if ($raw) {
+        try {
+            foreach ($p in $raw.PSObject.Properties) {
+                $arr = @()
+                foreach ($it in @($p.Value)) {
+                    if (-not $it.ip) { continue }
+                    $ts = [datetime]$it.ts
+                    if ((Get-Date) - $ts -gt [TimeSpan]::FromDays($FwConfig.IpRecordTtlDays)) { continue }
+                    $arr += @{ ip = [string]$it.ip; ms = [int]$it.ms; src = [string]$it.src; ts = $it.ts }
+                }
+                if ($arr.Count) { $map[$p.Name] = $arr }
+            }
+        } catch { }
+    }
+    return $map
+}
+
+function Add-FwIpRecord {
+    param([string]$Domain, [string]$IP, [int]$Ms, [string]$Source)
+    if (-not (Test-FwPublicIPv4 $IP)) { return }
+    $cache = Read-FwIpCache
+    $list = @()
+    if ($cache.ContainsKey($Domain)) { $list = @($cache[$Domain]) }
+    $hit = $list | Where-Object { $_.ip -eq $IP } | Select-Object -First 1
+    if ($hit) {
+        if ($Ms -ge 0 -and ($hit.ms -le 0 -or $Ms -lt [int]$hit.ms)) { $hit.ms = $Ms }
+        $hit.src = $Source
+        $hit.ts = (Get-Date).ToString('o')
+    } else {
+        $list += @{ ip = $IP; ms = $Ms; src = $Source; ts = (Get-Date).ToString('o') }
+    }
+    $cache[$Domain] = @($list | Sort-Object { if ([int]$_.ms -le 0) { 999999 } else { [int]$_.ms } } | Select-Object -First $FwConfig.IpRecordCap)
+    Set-FwJson -Path $FwIpCachePath -Value $cache
+}
+
+function Get-FwIpRecordStats {
+    $cache = Read-FwIpCache
+    $n = 0; $domains = 0
+    foreach ($k in $cache.Keys) { $domains++; $n += @($cache[$k]).Count }
+    return [pscustomobject]@{ Domains = $domains; Records = $n; Path = $FwIpCachePath }
 }
 
 # ------------------------- hosts 管理 -------------------------
@@ -155,7 +235,7 @@ function Set-FwHostsReadOnlySafe {
 }
 
 function Update-FwHosts {
-    param($Routes)   # 数组, 元素含 IP/Domain/Latency/Source
+    param($Routes)
     $orig = $false
     try { $orig = (Get-Item -LiteralPath $FwHostsPath -Force).IsReadOnly } catch { }
     Set-FwHostsReadOnlySafe $FwHostsPath $false
@@ -188,12 +268,15 @@ function Remove-FwHostsBlock {
 
 function Update-FwDnsCache { try { & ipconfig.exe /flushdns | Out-Null } catch { } }
 
-# ------------------------- 候选线路 -------------------------
+# ------------------------- 候选线路 (含 IP 记录) -------------------------
 function Get-FwCandidateIPs {
+    # 返回按"已知最快优先"排序的候选数组: @{IP;Source;LastMs}
     param([string]$Domain, [hashtable]$BlockMap)
     $map = @{}
+    $blockIp = if ($BlockMap -and $BlockMap.ContainsKey($Domain)) { $BlockMap[$Domain] } else { $null }
+
     foreach ($p in $FwConfig.DoHProviders) {
-        if ([int]$FwDohFail[$p.Name] -ge 3) { continue }   # 连续失败的服务商本轮起跳过
+        if ([int]$FwDohFail[$p.Name] -ge 3) { continue }
         try {
             $url  = '{0}?name={1}&type=A' -f $p.Uri, $Domain
             $resp = Invoke-RestMethod -Uri $url -Headers @{ Accept = 'application/dns-json' } -TimeoutSec $FwConfig.DohTimeoutSec
@@ -208,29 +291,43 @@ function Get-FwCandidateIPs {
             $script:FwDohFail[$p.Name] = [int]$FwDohFail[$p.Name] + 1
         }
     }
-    # 系统 DNS 兜底/补充: 排除当前 hosts 注入的 IP, 保证测的是"真实直连线路"
-    $blockIp = if ($BlockMap -and $BlockMap.ContainsKey($Domain)) { $BlockMap[$Domain] } else { $null }
     try {
         foreach ($addr in [Net.Dns]::GetHostAddresses($Domain)) {
             $ip = $addr.IPAddressToString
             if (-not (Test-FwPublicIPv4 $ip)) { continue }
-            if ($blockIp -and $ip -eq $blockIp) { continue }
             if (-not $map.ContainsKey($ip)) { $map[$ip] = 'SystemDNS' }
         }
     } catch { }
-    return $map
+
+    # 合并历史 IP 记录(转发记录): 排除当前 hosts 注入项, 记录来源标注 Cache
+    $cache = Read-FwIpCache
+    $lastMs = @{}
+    if ($cache.ContainsKey($Domain)) {
+        foreach ($it in @($cache[$Domain])) {
+            $ip = [string]$it.ip
+            if (-not (Test-FwPublicIPv4 $ip)) { continue }
+            if ($blockIp -and $ip -eq $blockIp) { continue }
+            if (-not $map.ContainsKey($ip)) { $map[$ip] = 'Record' }
+            if (-not $lastMs.ContainsKey($ip) -or ([int]$it.ms -ge 0 -and [int]$it.ms -lt [int]$lastMs[$ip])) { $lastMs[$ip] = [int]$it.ms }
+        }
+    }
+
+    $out = @()
+    foreach ($ip in $map.Keys) { $out += @{ IP = $ip; Source = $map[$ip]; LastMs = [int]$lastMs[$ip] } }
+    return @($out | Sort-Object { if ($_.LastMs -le 0) { 900000 + (Get-Random -Maximum 1000) } else { $_.LastMs } })
 }
 
 function Select-FwBestRoute {
     param([string]$Domain, [hashtable]$BlockMap)
-    $cands = Get-FwCandidateIPs -Domain $Domain -BlockMap $BlockMap
+    $cands = @(Get-FwCandidateIPs -Domain $Domain -BlockMap $BlockMap)
     if ($cands.Count -eq 0) { return $null }
     $best = $null
-    foreach ($ip in @($cands.Keys) | Select-Object -First $FwConfig.CandidateCap) {
-        $lat = Measure-FwTcpLatency $ip
+    foreach ($c in ($cands | Select-Object -First $FwConfig.CandidateCap)) {
+        $lat = Measure-FwTcpLatency $c.IP
+        Add-FwIpRecord -Domain $Domain -IP $c.IP -Ms $lat -Source $c.Source   # 无论成败都记入 IP 转发记录
         if ($lat -lt 0) { continue }
         if ($null -eq $best -or $lat -lt $best.Latency) {
-            $best = [pscustomobject]@{ Domain = $Domain; IP = $ip; Latency = $lat; Source = $cands[$ip] }
+            $best = [pscustomobject]@{ Domain = $Domain; IP = $c.IP; Latency = $lat; Source = $c.Source }
         }
         if ($lat -le 10) { break }
     }
@@ -240,13 +337,13 @@ function Select-FwBestRoute {
 # ------------------------- 直连质量基准 -------------------------
 function Measure-FwDirectQuality {
     $blockMap = Get-FwActiveBlockMap
-    $pool = Get-FwCandidateIPs -Domain 'github.com' -BlockMap $blockMap
+    $pool = @(Get-FwCandidateIPs -Domain 'github.com' -BlockMap $blockMap)
     if ($pool.Count -eq 0) {
         return [pscustomobject]@{ Reachable = $false; TcpMs = -1; Probed = 0 }
     }
     $best = -1; $probed = 0
-    foreach ($ip in @($pool.Keys) | Select-Object -First 4) {
-        $lat = Measure-FwTcpLatency $ip
+    foreach ($c in ($pool | Select-Object -First 4)) {
+        $lat = Measure-FwTcpLatency $c.IP
         $probed++
         if ($lat -lt 0) { continue }
         if ($best -lt 0 -or $lat -lt $best) { $best = $lat }
@@ -255,19 +352,119 @@ function Measure-FwDirectQuality {
     return [pscustomobject]@{ Reachable = ($best -ge 0); TcpMs = $best; Probed = $probed }
 }
 
+# ------------------------- GitHub 专项优化 (v1.1) -------------------------
+function Get-FwCurl {
+    try { $c = Get-Command curl.exe -ErrorAction Stop; return $c.Source } catch { return $null }
+}
+
+function Invoke-FwGithubHttpCheck {
+    # 用 curl --resolve 强制走指定 IP 做真实 HTTPS 请求, 返回状态码/总耗时/下载速度
+    param([string]$Url, [string]$Domain, [string]$IP, [string]$OutFile = $null, [int]$MaxTime = 10)
+    $curl = Get-FwCurl
+    if (-not $curl) { return $null }
+    $nullDev = if ($OutFile) { $OutFile } else { 'NUL' }
+    $arg = @('-sS','-o',$nullDev,'-w','%{http_code} %{time_total} %{speed_download}','--resolve',("{0}:443:{1}" -f $Domain, $IP),'--max-time',[string]$MaxTime,'--tlsv1.2',$Url)
+    try {
+        $out = (& $curl @arg 2>$null) -join ''
+        if ($out -match '^\s*(\d{3})\s+([\d.]+)\s+(\d+)') {
+            return [pscustomobject]@{
+                Code      = [int]$Matches[1]
+                Seconds   = [math]::Round([double]$Matches[2], 3)
+                SpeedKBps = [math]::Round([long]$Matches[3] / 1KB, 1)
+                Ip        = $IP; Domain = $Domain; Url = $Url
+            }
+        }
+    } catch { }
+    return $null
+}
+
+function Invoke-FwGithubBoost {
+    # GitHub 专项体检: HTTP 可达性 + 真实下载速度 (走当前加速线路)
+    $blockMap = Get-FwActiveBlockMap
+    $targets = @(
+        @{ Name = 'github.com 首页';   Domain = 'github.com';                Url = 'https://github.com/thepgl114514/FlashWiFi' },
+        @{ Name = 'raw 文件';          Domain = 'raw.githubusercontent.com'; Url = 'https://raw.githubusercontent.com/thepgl114514/FlashWiFi/main/README.md' },
+        @{ Name = 'codeload 归档';     Domain = 'codeload.github.com';       Url = 'https://codeload.github.com/thepgl114514/FlashWiFi/tar.gz/refs/heads/main' }
+    )
+    $rows = @(); $speed = 0.0
+    foreach ($t in $targets) {
+        $ip = if ($blockMap.ContainsKey($t.Domain)) { $blockMap[$t.Domain] } else { $null }
+        if (-not $ip) {
+            $r = $null
+            try { $r = @(Get-FwCandidateIPs -Domain $t.Domain -BlockMap @{}) | Select-Object -First 1 } catch { }
+            if ($r) { $ip = $r.IP }
+        }
+        if (-not $ip) { $rows += [pscustomobject]@{ Name = $t.Name; Code = 0; Seconds = -1; SpeedKBps = 0; Ip = '-' }; continue }
+        $chk = $null
+        try { $chk = Invoke-FwGithubHttpCheck -Url $t.Url -Domain $t.Domain -IP $ip -MaxTime 12 } catch { }
+        if ($chk) {
+            $rows += [pscustomobject]@{ Name = $t.Name; Code = $chk.Code; Seconds = $chk.Seconds; SpeedKBps = $chk.SpeedKBps; Ip = $ip }
+            if ($t.Name -eq 'codeload 归档' -or ($speed -eq 0 -and $chk.SpeedKBps -gt 0)) { $speed = [math]::Max($speed, $chk.SpeedKBps) }
+            Add-FwIpRecord -Domain $t.Domain -IP $ip -Ms ([int]($chk.Seconds * 1000)) -Source 'HTTP'
+        } else {
+            $rows += [pscustomobject]@{ Name = $t.Name; Code = 0; Seconds = -1; SpeedKBps = 0; Ip = $ip }
+        }
+    }
+    return [pscustomobject]@{ CheckedAt = Get-Date; Rows = $rows; SpeedKBps = $speed }
+}
+
+function Set-FwGitTuning {
+    $prev = @{}
+    $applied = 0
+    foreach ($k in $FwGitTune.Keys) {
+        if ($null -eq $FwGitTune[$k]) { continue }
+        $cur = ''
+        try { $cur = (& git.exe config --global --get $k 2>$null) -join '' } catch { }
+        $prev[$k] = $cur
+        try {
+            & git.exe config --global $k ([string]$FwGitTune[$k]) 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { $applied++ }
+        } catch { }
+    }
+    Set-FwJson -Path $FwGitTunePath -Value $prev
+    Write-FwLog ('GitHub 专项 Git 调优已开启: ' + $applied + ' 项写入全局 git 配置(原值已备份)') | Out-Null
+    return $applied
+}
+
+function Reset-FwGitTuning {
+    $prev = Get-FwJson -Path $FwGitTunePath -Default $null
+    $n = 0
+    if ($prev) {
+        foreach ($p in $prev.PSObject.Properties) {
+            $val = [string]$p.Value
+            try {
+                if ([string]::IsNullOrEmpty($val)) { & git.exe config --global --unset $p.Name 2>$null | Out-Null }
+                else { & git.exe config --global $p.Name $val 2>$null | Out-Null }
+                $n++
+            } catch { }
+        }
+        try { Remove-Item -LiteralPath $FwGitTunePath -Force -ErrorAction SilentlyContinue } catch { }
+    }
+    Write-FwLog ('GitHub Git 调优已恢复原设置 (' + $n + ' 项)') | Out-Null
+    return $n
+}
+
+function Get-FwGitTuningStatus {
+    try {
+        $v = (& git.exe config --global --get http.postBuffer 2>$null) -join ''
+        if ($v -eq $FwGitTune['http.postBuffer']) { return '已开启' }
+        if ($v) { return '部分自定义 (' + $v + ')' }
+    } catch { }
+    return '未开启'
+}
+
 # ------------------------- 智能加速主循环 -------------------------
 # 三档策略(Mode=auto 时自动判定):
-#   none  直连且 TCP<=ExcellentTcpMs      -> 不加速(已有条目自动清除)
-#   page  直连但慢                         -> 轻度页面加速(仅核心域名)
-#   full  直连不可达                       -> 深度加速(全部域名)
-# 手动档位: page / full 直接强制执行对应策略
-# -ReportOnly 仅检测不写 hosts; -WriteHosts 强制写入一次
+#   none  直连且 TCP<=ExcellentTcpMs -> 不加速(已有条目自动清除)
+#   page  直连但网速不佳             -> 轻度页面加速(仅核心域名, 不过度加速)
+#   full  完全无法直连               -> 深度加速(13 个 GitHub 专项域名)
 function Invoke-FwCycle {
     param(
         [string]$Mode = 'auto',
         [hashtable]$LastMap = $null,
         [switch]$WriteHosts,
-        [switch]$ReportOnly
+        [switch]$ReportOnly,
+        [switch]$SkipBoost
     )
     $q = Measure-FwDirectQuality
     $effective = $Mode
@@ -277,14 +474,15 @@ function Invoke-FwCycle {
         else { $effective = 'page' }
     }
 
-    $makeState = {
-        param($eff)
+    $newState = {
+        param($eff, $entries, $boost)
         [pscustomobject]@{
             CheckedAt  = Get-Date
             Direct     = $q
             Mode       = $eff
             ModeConfig = $Mode
-            Entries    = @()
+            Entries    = @($entries)
+            Boost      = $boost
         }
     }
 
@@ -294,8 +492,10 @@ function Invoke-FwCycle {
             $removed = Remove-FwHostsBlock
             if ($removed) { Update-FwDnsCache }
         }
-        Write-FwLog ('档位=none 直连极佳(github.com TCP {0}ms) 不加速{1}' -f $q.TcpMs, $(if ($removed) { ' | 已自动移除 hosts 条目' } else { '' })) | Out-Null
-        $st = & $makeState 'none'
+        $boost = $null
+        if (-not $SkipBoost) { try { $boost = Invoke-FwGithubBoost } catch { } }
+        Write-FwLog ('档位=none 直连极佳(github.com TCP ' + $q.TcpMs + 'ms) 不加速' + $(if ($removed) { ' | 已自动移除 hosts 条目' } else { '' })) | Out-Null
+        $st = & $newState 'none' @() $boost
         Set-FwState $st
         return @{ State = $st; LastMap = @{} }
     }
@@ -309,19 +509,20 @@ function Invoke-FwCycle {
         if ($r) { $routes += [pscustomobject]$r }
     }
 
-    $st = & $makeState $effective
-    $st.Entries = $routes
-
-    if ($routes.Count -eq 0) {
-        Write-FwLog ('档位={0} 但未测出任何可用线路(网络异常?), 保持现状继续监测' -f $effective) | Out-Null
+    if ($ReportOnly) {
+        $boost = $null
+        if (-not $SkipBoost) { try { $boost = Invoke-FwGithubBoost } catch { } }
+        $st = & $newState $effective $routes $boost
         Set-FwState $st
-        return @{ State = $st; LastMap = if ($LastMap) { $LastMap } else { @{} } }
+        Write-FwLog ('档位=' + $effective + '(仅检测) 最快线路: ' + (($routes | ForEach-Object { $_.Domain + '=' + $_.Latency + 'ms' }) -join ' ')) | Out-Null
+        return @{ State = $st; LastMap = $LastMap }
     }
 
-    if ($ReportOnly) {
-        Write-FwLog ('档位={0}(仅检测) 候选最快: {1}' -f $effective, (($routes | ForEach-Object { '{0}={1}ms' -f $_.Domain, $_.Latency }) -join ' ')) | Out-Null
+    if ($routes.Count -eq 0) {
+        Write-FwLog ('档位=' + $effective + ' 未测出任何可用线路(网络异常?), 保持现状继续监测') | Out-Null
+        $st = & $newState $effective @() $null
         Set-FwState $st
-        return @{ State = $st; LastMap = $LastMap }
+        return @{ State = $st; LastMap = if ($LastMap) { $LastMap } else { @{} } }
     }
 
     $newMap = @{}
@@ -337,27 +538,29 @@ function Invoke-FwCycle {
         try {
             Update-FwHosts $routes
             Update-FwDnsCache
-            Write-FwLog ('档位={0} 已切换最快线路 {1}/{2} 个域名 (直连TCP={3}ms)' -f $effective, $routes.Count, $domainSet.Count, $q.TcpMs) | Out-Null
+            Write-FwLog ('档位=' + $effective + ' 已切换最快线路 ' + $routes.Count + '/' + $domainSet.Count + ' 个域名 (直连TCP=' + $q.TcpMs + 'ms)') | Out-Null
         } catch {
             Write-FwLog ('写入 hosts 失败: ' + $_.Exception.Message) | Out-Null
         }
     } else {
-        Write-FwLog ('档位={0} 直连TCP={1}ms 线路无变化' -f $effective, $q.TcpMs) | Out-Null
+        Write-FwLog ('档位=' + $effective + ' 直连TCP=' + $q.TcpMs + 'ms 线路无变化') | Out-Null
     }
+    $boost = $null
+    if (-not $SkipBoost) { try { $boost = Invoke-FwGithubBoost } catch { } }
+    $st = & $newState $effective $routes $boost
     Set-FwState $st
     return @{ State = $st; LastMap = $newMap }
 }
 
-# 后台守护进程主循环: 行为完全由 settings.json 驱动
 function Start-FwMonitorLoop {
     $lastMap = @{}
-    Write-FwLog ("后台监测进程启动 PID=" + $PID) | Out-Null
+    Write-FwLog ('后台监测进程启动 PID=' + $PID) | Out-Null
     while ($true) {
         try {
             $s = Get-FwSettings
-            if ([int]$s.watcherPid -ne $PID) { break }   # 被新进程接管或已被停止
+            if ([int]$s.watcherPid -ne $PID) { break }
             if ($s.enabled) {
-                $res = Invoke-FwCycle -Mode ([string]$s.mode) -LastMap $lastMap
+                $res = Invoke-FwCycle -Mode ([string]$s.mode) -LastMap $lastMap -SkipBoost
                 $lastMap = $res.LastMap
             }
             $wait = [int]$s.interval
@@ -368,7 +571,7 @@ function Start-FwMonitorLoop {
             Start-Sleep -Seconds 15
         }
     }
-    Write-FwLog ("后台监测进程退出 PID=" + $PID) | Out-Null
+    Write-FwLog ('后台监测进程退出 PID=' + $PID) | Out-Null
 }
 
 # ------------------------- DNS(改IP) 能力 -------------------------
@@ -391,15 +594,17 @@ function Get-FwDnsStatus {
 
 function Set-FwDns {
     param([string[]]$Servers)
+    $clean = @($Servers | Where-Object { $_ -match '^(\d{1,3}\.){3}\d{1,3}$' })
+    if ($clean.Count -eq 0) { return 0 }
     $n = 0; $err = ''
     foreach ($a in Get-FwActiveAdapters) {
         try {
-            Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses $Servers -ErrorAction Stop
+            Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses $clean -ErrorAction Stop
             $n++
         } catch { $err = $_.Exception.Message }
     }
     Update-FwDnsCache
-    if ($n -gt 0) { Write-FwLog ('DNS(改IP) 已切换为 ' + ($Servers -join ' / ') + ' 影响 ' + $n + ' 个连接') | Out-Null }
+    if ($n -gt 0) { Write-FwLog ('DNS(改IP) 已切换为 ' + ($clean -join ' / ') + ' 影响 ' + $n + ' 个连接') | Out-Null }
     elseif ($err) { Write-FwLog ('DNS 切换失败: ' + $err) | Out-Null }
     return $n
 }
